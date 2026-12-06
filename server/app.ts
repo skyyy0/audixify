@@ -962,6 +962,13 @@ export function createApiApp(): express.Express {
     });
   });
 
+  app.use('/api', (req, res) => {
+    res.status(404).json({
+      error: `Endpoint API tidak ditemukan: ${req.method} ${req.originalUrl || req.url}`,
+      code: 'API_ROUTE_NOT_FOUND',
+    });
+  });
+
   app.use(
     '/api',
     (

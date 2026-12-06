@@ -3,12 +3,24 @@
   "buildCommand": "npm run build",
   "outputDirectory": "dist",
   "functions": {
-    "api/[...route].ts": {
+    "api/index.ts": {
       "maxDuration": 30,
       "includeFiles": "server/**"
     }
   },
   "rewrites": [
+    {
+      "source": "/api/(.*)",
+      "destination": "/api/index?__vpath=$1"
+    },
+    {
+      "source": "/api",
+      "destination": "/api/index?__vpath="
+    },
+    {
+      "source": "/(robots\\.txt|sitemap\\.xml)",
+      "destination": "/api/index?__vpath=$1"
+    },
     {
       "source": "/((?!api/|__/|robots\\.txt|sitemap\\.xml|manifest\\.webmanifest|sw\\.js|workbox-.*\\.js|registerSW\\.js|icon\\.svg|pwa-.*\\.png|apple-touch-icon\\.png).*)",
       "destination": "/index.html"
