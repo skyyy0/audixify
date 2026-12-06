@@ -1,5 +1,5 @@
 import { AnimatePresence, MotionConfig, motion } from 'motion/react';
-import { lazy, Suspense, useCallback, useEffect, useRef, useState } from 'react';
+import { Suspense, useCallback, useEffect, useRef, useState } from 'react';
 import { ArrowUp, CheckCircle2, Flame, WifiOff, X } from 'lucide-react';
 import { ArtistAlbumView } from './components/ArtistAlbumView';
 import { ChartsView } from './components/ChartsView';
@@ -33,29 +33,30 @@ import {
   subscribeSafeMode,
   type SafeModeState,
 } from './utils/apiFetch';
+import { lazyWithRetry } from './utils/lazyWithRetry';
 import { IOS_SPRING_SNAPPY } from './utils/motion';
 
-const NowPlayingDrawer = lazy(() =>
+const NowPlayingDrawer = lazyWithRetry(() =>
   import('./components/NowPlayingDrawer').then((m) => ({ default: m.NowPlayingDrawer })),
 );
 
-const ProfileView = lazy(() =>
+const ProfileView = lazyWithRetry(() =>
   import('./components/ProfileView').then((m) => ({ default: m.ProfileView })),
 );
 
-const SupportPage = lazy(() =>
+const SupportPage = lazyWithRetry(() =>
   import('./components/SupportPage').then((m) => ({ default: m.SupportPage })),
 );
 
-const MusicCollageModal = lazy(() =>
+const MusicCollageModal = lazyWithRetry(() =>
   import('./components/MusicCollageModal').then((m) => ({ default: m.MusicCollageModal })),
 );
 
-const ListenTogetherPage = lazy(() =>
+const ListenTogetherPage = lazyWithRetry(() =>
   import('./components/ListenTogetherPage').then((m) => ({ default: m.ListenTogetherPage })),
 );
 
-const TikTokEventModal = lazy(() =>
+const TikTokEventModal = lazyWithRetry(() =>
   import('./components/TikTokEventModal').then((m) => ({ default: m.TikTokEventModal })),
 );
 

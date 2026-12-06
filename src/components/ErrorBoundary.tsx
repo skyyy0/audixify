@@ -1,5 +1,6 @@
 import { Component, type ErrorInfo, type ReactNode } from 'react';
 import { RefreshCw } from 'lucide-react';
+import { isDynamicImportError } from '../utils/lazyWithRetry';
 
 interface ErrorBoundaryProps {
   children: ReactNode;
@@ -8,15 +9,20 @@ interface ErrorBoundaryProps {
 interface ErrorBoundaryState {
   hasError: boolean;
   message: string;
+  isChunkError: boolean;
 }
 
 export class ErrorBoundary extends Component<ErrorBoundaryProps, ErrorBoundaryState> {
-  state: ErrorBoundaryState = { hasError: false, message: '' };
+  state: ErrorBoundaryState = { hasError: false, message: '', isChunkError: false };
 
   static getDerivedStateFromError(error: Error): ErrorBoundaryState {
+    const isChunkError = isDynamicImportError(error);
     return {
       hasError: true,
-      message: error?.message || 'An unexpected interface error occurred.',
+      isChunkError,
+      message: isChunkError
+        ? 'Versi baru Audixify sudah tersedia. Muat ulang halaman untuk memperbarui modul tampilan.'
+        : error?.message || 'An unexpected interface error occurred.',
     };
   }
 
@@ -25,7 +31,11 @@ export class ErrorBoundary extends Component<ErrorBoundaryProps, ErrorBoundarySt
   }
 
   handleRecover = () => {
-    this.setState({ hasError: false, message: '' });
+    if (this.state.isChunkError) {
+      window.location.reload();
+      return;
+    }
+    this.setState({ hasError: false, message: '', isChunkError: false });
   };
 
   render() {
@@ -33,7 +43,9 @@ export class ErrorBoundary extends Component<ErrorBoundaryProps, ErrorBoundarySt
       return (
         <div className="min-h-screen w-full flex items-center justify-center p-6 bg-[#EAEAE5] dark:bg-[#07080B] text-zinc-900 dark:text-zinc-100">
           <div className="max-w-md w-full rounded-[28px] ios-glass p-7 text-center space-y-4">
-            <h1 className="font-display text-xl font-bold">Playback view interrupted</h1>
+            <h1 className="font-display text-xl font-bold">
+              {this.state.isChunkError ? 'Pembaruan Audixify Tersedia' : 'Playback view interrupted'}
+            </h1>
             <p className="text-sm text-zinc-600 dark:text-zinc-400">{this.state.message}</p>
             <button
               type="button"
@@ -41,7 +53,7 @@ export class ErrorBoundary extends Component<ErrorBoundaryProps, ErrorBoundarySt
               className="inline-flex items-center gap-2 px-5 py-2.5 rounded-full bg-[#FF4D2E] text-white text-sm font-semibold hover:bg-[#E63E21] active:scale-95 transition-transform"
             >
               <RefreshCw className="w-4 h-4" />
-              <span>Restore Audixify</span>
+              <span>{this.state.isChunkError ? 'Muat Ulang Halaman' : 'Restore Audixify'}</span>
             </button>
           </div>
         </div>

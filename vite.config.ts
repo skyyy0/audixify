@@ -55,7 +55,7 @@ export default defineConfig(() => {
           clientsClaim: true,
           maximumFileSizeToCacheInBytes: 5 * 1024 * 1024,
           navigateFallback: '/index.html',
-          navigateFallbackDenylist: [/^\/api\//, /^\/__\//, /^\/manifest\.webmanifest$/, /^\/robots\.txt$/],
+          navigateFallbackDenylist: [/^\/api\//, /^\/__\//, /^\/assets\//, /^\/manifest\.webmanifest$/, /^\/robots\.txt$/],
           globPatterns: ['**/*.{js,css,html,svg,png,ico,woff2}'],
           runtimeCaching: [
             {
