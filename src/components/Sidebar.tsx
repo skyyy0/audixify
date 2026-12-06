@@ -5,7 +5,16 @@ import { usePlayer } from '../context/PlayerContext';
 import { BrandMark } from './BrandMark';
 import { DeveloperBadge, GreenVerifiedBadge } from './VerifiedBadge';
 
-export type NavDestination = 'discover' | 'charts' | 'search' | 'library' | 'profile' | 'playlist' | 'artist' | 'album';
+export type NavDestination =
+  | 'discover'
+  | 'charts'
+  | 'search'
+  | 'dixy'
+  | 'library'
+  | 'profile'
+  | 'playlist'
+  | 'artist'
+  | 'album';
 
 interface SidebarProps {
   activeView: NavDestination;
@@ -42,6 +51,7 @@ export function Sidebar({
     { id: 'discover', label: 'Home', icon: Compass },
     { id: 'charts', label: 'Top Charts', icon: BarChart3 },
     { id: 'search', label: 'Search', icon: Search },
+    { id: 'dixy', label: 'Dixy AI', icon: Sparkles },
     { id: 'library', label: 'Your Library', icon: Library },
     { id: 'profile', label: 'Profile', icon: User },
   ];
@@ -88,6 +98,11 @@ export function Sidebar({
                   />
                 )}
                 <span className="flex-1 text-left truncate">{item.label}</span>
+                {item.id === 'dixy' && (
+                  <span className="px-1.5 py-0.5 rounded-md bg-[#FF4D2E]/15 text-[#FF4D2E] text-[9px] font-mono font-bold uppercase tracking-wider">
+                    AI
+                  </span>
+                )}
                 {item.id === 'profile' && (
                   <span className="flex items-center gap-1">
                     {(profile?.streakCount ?? 0) >= 1 && (

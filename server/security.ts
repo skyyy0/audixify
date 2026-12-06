@@ -359,7 +359,10 @@ export function antiBotApiGuard(req: Request, res: Response, next: NextFunction)
   }
 
   const isHeavyRoute =
-    req.path === '/api/stream' || req.path === '/api/search' || req.path === '/api/mv';
+    req.path === '/api/stream' ||
+    req.path === '/api/search' ||
+    req.path === '/api/mv' ||
+    req.path === '/api/ai/chat';
   const bucketKind =
     req.path === '/api/discover' ? 'discover' : isHeavyRoute ? 'heavy' : 'api';
 

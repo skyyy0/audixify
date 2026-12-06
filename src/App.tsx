@@ -7,6 +7,7 @@ import { DiscoverView } from './components/DiscoverView';
 import { EqualizerModal } from './components/EqualizerModal';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { LibraryView } from './components/LibraryView';
+import { DixyView, type DixyMessageItem } from './components/DixyView';
 import { PlayerBar } from './components/PlayerBar';
 import { PWAPromptModal } from './components/PWAPromptModal';
 import { SafeModeModal } from './components/SafeModeModal';
@@ -19,7 +20,13 @@ import { AuthProvider, useAuth } from './context/AuthContext';
 import { PlayerProvider, usePlayer } from './context/PlayerContext';
 import { SharedPlaylistsProvider } from './context/SharedPlaylistsContext';
 import { usePWAInstall } from './hooks/usePWAInstall';
-import type { DiscoverPayload, RegionScope, SearchPayload } from './types/music';
+import type {
+  DiscoverPayload,
+  DixyChatResponse,
+  DixyModelId,
+  RegionScope,
+  SearchPayload,
+} from './types/music';
 import {
   apiFetch,
   checkReloadSpamOnBoot,
@@ -60,8 +67,15 @@ function isListenTogetherPath(pathname: string): boolean {
 function AudixifyShell() {
   const {
     currentTrack,
+    isPlaying,
+    recentTracks,
     toastMessage,
+    showToast,
+    playTrack,
+    addToQueue,
     togglePlayPause,
+    nextTrack,
+    prevTrack,
     toggleMute,
     seekTo,
     setEqModalOpen,
@@ -95,6 +109,26 @@ function AudixifyShell() {
   const [tiktokEventOpen, setTiktokEventOpen] = useState(false);
   const [safeMode, setSafeMode] = useState<SafeModeState>({ active: false, reason: '' });
 
+  const [dixyModel, setDixyModel] = useState<DixyModelId>(() => {
+    try {
+      const saved = localStorage.getItem('audixify_dixy_model_v1');
+      if (
+        saved === 'glm-5.3-flash' ||
+        saved === 'deepseek-v4.1-flash-1017' ||
+        saved === 'gpt-6-luna'
+      ) {
+        return saved;
+      }
+    } catch {}
+    return 'glm-5.3-flash';
+  });
+  const [dixyMessages, setDixyMessages] = useState<DixyMessageItem[]>([]);
+  const [dixySending, setDixySending] = useState(false);
+
+  const dixyMessagesRef = useRef<DixyMessageItem[]>(dixyMessages);
+  dixyMessagesRef.current = dixyMessages;
+  const dixySendingRef = useRef(false);
+  dixySendingRef.current = dixySending;
   const mainScrollRef = useRef<HTMLElement | null>(null);
   const currentTimeRef = useRef(0);
 
@@ -292,15 +326,15 @@ function AudixifyShell() {
         e.preventDefault();
         setShortcutsOpen((o) => !o);
       } else if (e.key === 'ArrowRight' && currentTrack) {
-        const audio = document.querySelector('audio');
-        if (audio) {
-          currentTimeRef.current = audio.currentTime;
+        const mediaEl = document.querySelector('video, audio') as HTMLMediaElement | null;
+        if (mediaEl) {
+          currentTimeRef.current = mediaEl.currentTime;
           seekTo(currentTimeRef.current + 5);
         }
       } else if (e.key === 'ArrowLeft' && currentTrack) {
-        const audio = document.querySelector('audio');
-        if (audio) {
-          currentTimeRef.current = audio.currentTime;
+        const mediaEl = document.querySelector('video, audio') as HTMLMediaElement | null;
+        if (mediaEl) {
+          currentTimeRef.current = mediaEl.currentTime;
           seekTo(Math.max(0, currentTimeRef.current - 5));
         }
       }
@@ -344,6 +378,164 @@ function AudixifyShell() {
     setDetailTarget(null);
     setActiveView('search');
   };
+
+  const handleSelectDixyModel = useCallback((model: DixyModelId) => {
+    setDixyModel(model);
+    try {
+      localStorage.setItem('audixify_dixy_model_v1', model);
+    } catch {}
+  }, []);
+
+  const sendDixyMessage = useCallback(
+    async (rawPrompt: string) => {
+      const prompt = rawPrompt.trim();
+      if (!prompt || dixySendingRef.current) return;
+
+      const userItem: DixyMessageItem = {
+        id: `dixy-u-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+        role: 'user',
+        content: prompt,
+        createdAt: new Date().toISOString(),
+      };
+
+      const historyPayload = [...dixyMessagesRef.current, userItem]
+        .slice(-14)
+        .map((m) => ({ role: m.role, content: m.content }));
+
+      setDixyMessages((prev) => [...prev, userItem]);
+      setDixySending(true);
+
+      try {
+        const res = await apiFetch('/api/ai/chat', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            messages: historyPayload,
+            model: dixyModel,
+            context: {
+              ...(currentTrack
+                ? {
+                    currentTrack: {
+                      title: currentTrack.title,
+                      artist: currentTrack.artist,
+                    },
+                  }
+                : {}),
+              isPlaying,
+              recentTitles: recentTracks.slice(0, 5).map((t) => `${t.title} - ${t.artist}`),
+            },
+          }),
+        });
+
+        const payload = (await res.json().catch(() => ({}))) as Partial<DixyChatResponse> & {
+          error?: string;
+        };
+
+        if (!res.ok) {
+          throw new Error(payload.error || `Gagal menghubungi Dixy (HTTP ${res.status})`);
+        }
+
+        const command = payload.command ?? { action: 'none' as const };
+        const resolvedTracks = Array.isArray(payload.resolvedTracks) ? payload.resolvedTracks : [];
+        let executionSummary: string | undefined;
+
+        if (command.action === 'play') {
+          if (resolvedTracks.length > 0) {
+            const target = resolvedTracks[0];
+            playTrack(target, resolvedTracks);
+            executionSummary = `Memutar: ${target.title} — ${target.artist}`;
+            showToast(`Dixy memutar "${target.title}"`);
+          } else if (command.query) {
+            executionSummary = `Lagu "${command.query}" tidak ditemukan otomatis`;
+          }
+        } else if (command.action === 'queue') {
+          if (resolvedTracks.length > 0) {
+            const target = resolvedTracks[0];
+            addToQueue(target);
+            executionSummary = `Ditambahkan ke Queue: ${target.title}`;
+          }
+        } else if (command.action === 'recommend') {
+          if (resolvedTracks.length > 0) {
+            executionSummary = `${resolvedTracks.length} lagu rekomendasi siap diputar`;
+          }
+        } else if (command.action === 'search') {
+          if (resolvedTracks.length > 0) {
+            executionSummary = `${resolvedTracks.length} hasil ditemukan di Audixify`;
+          } else if (command.query) {
+            setSearchQuery(command.query);
+            executionSummary = `Kata kunci pencarian: "${command.query}"`;
+          }
+        } else if (command.action === 'pause') {
+          if (isPlaying) togglePlayPause();
+          executionSummary = 'Pemutaran dijeda';
+        } else if (command.action === 'resume') {
+          if (!isPlaying && currentTrack) togglePlayPause();
+          executionSummary = 'Pemutaran dilanjutkan';
+        } else if (command.action === 'next') {
+          nextTrack();
+          executionSummary = 'Lanjut ke lagu berikutnya';
+        } else if (command.action === 'previous') {
+          prevTrack();
+          executionSummary = 'Kembali ke lagu sebelumnya';
+        }
+
+        const assistantItem: DixyMessageItem = {
+          id: `dixy-a-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+          role: 'assistant',
+          content:
+            payload.reply?.trim() || 'Siap, ada lagi yang bisa Dixy bantu di Audixify?',
+          model: payload.model || dixyModel,
+          command,
+          resolvedTracks,
+          executionSummary,
+          createdAt: new Date().toISOString(),
+        };
+        setDixyMessages((prev) => [...prev, assistantItem]);
+      } catch (err) {
+        const message =
+          err instanceof Error ? err.message : 'Gagal terhubung ke layanan Dixy AI.';
+        setDixyMessages((prev) => [
+          ...prev,
+          {
+            id: `dixy-err-${Date.now()}`,
+            role: 'assistant',
+            content: message,
+            model: dixyModel,
+            error: true,
+            createdAt: new Date().toISOString(),
+          },
+        ]);
+      } finally {
+        setDixySending(false);
+      }
+    },
+    [
+      addToQueue,
+      currentTrack,
+      dixyModel,
+      isPlaying,
+      nextTrack,
+      playTrack,
+      prevTrack,
+      recentTracks,
+      showToast,
+      togglePlayPause,
+    ],
+  );
+
+  const handleOpenDixyWithPrompt = useCallback(
+    (prompt?: string) => {
+      setDetailTarget(null);
+      setActiveView('dixy');
+      if (mainScrollRef.current) {
+        mainScrollRef.current.scrollTop = 0;
+      }
+      if (prompt && prompt.trim()) {
+        void sendDixyMessage(prompt);
+      }
+    },
+    [sendDixyMessage],
+  );
 
   const handleArtistClick = (name: string) => {
     setDetailTarget({
@@ -528,6 +720,8 @@ function AudixifyShell() {
                 onRegionChange={handleRegionChange}
                 onHomeClick={() => handleNavigate('discover')}
                 onProfileClick={() => handleNavigate('profile')}
+                isDixyActive={activeView === 'dixy'}
+                onOpenDixy={() => handleNavigate('dixy')}
               />
 
               <main
@@ -558,6 +752,7 @@ function AudixifyShell() {
                       onOpenCollageStudio={() => setCollageModalOpen(true)}
                       onOpenListenTogether={openListenTogetherPage}
                       onOpenTikTokEvent={() => setTiktokEventOpen(true)}
+                      onOpenDixyWithPrompt={handleOpenDixyWithPrompt}
                     />
                   </div>
 
@@ -588,6 +783,16 @@ function AudixifyShell() {
                           onQuickQuery={(q) => handleSearchSubmit(q)}
                           onArtistClick={handleArtistClick}
                           onAlbumClick={handleAlbumClick}
+                        />
+                      ) : activeView === 'dixy' ? (
+                        <DixyView
+                          messages={dixyMessages}
+                          selectedModel={dixyModel}
+                          onSelectModel={handleSelectDixyModel}
+                          sending={dixySending}
+                          onSendMessage={sendDixyMessage}
+                          onClearChat={() => setDixyMessages([])}
+                          onArtistClick={handleArtistClick}
                         />
                       ) : activeView === 'profile' ? (
                         <Suspense

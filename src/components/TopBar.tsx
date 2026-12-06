@@ -1,6 +1,6 @@
 import { motion } from 'motion/react';
 import { useEffect, useRef } from 'react';
-import { Moon, Search, Sun, User, X } from 'lucide-react';
+import { Moon, Search, Sparkles, Sun, User, X } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
 import { usePlayer } from '../context/PlayerContext';
 import type { RegionScope } from '../types/music';
@@ -16,6 +16,8 @@ interface TopBarProps {
   onRegionChange: (scope: RegionScope) => void;
   onHomeClick: () => void;
   onProfileClick: () => void;
+  isDixyActive?: boolean;
+  onOpenDixy: () => void;
 }
 
 const REGION_TABS: Array<{ id: RegionScope; label: string }> = [
@@ -33,6 +35,8 @@ export function TopBar({
   onRegionChange,
   onHomeClick,
   onProfileClick,
+  isDixyActive = false,
+  onOpenDixy,
 }: TopBarProps) {
   const { theme, toggleTheme } = usePlayer();
   const { user, profile, isDeveloper, showGreenCheckmark } = useAuth();
@@ -98,8 +102,23 @@ export function TopBar({
           )}
         </form>
 
-        {/* Region Segmented Capsule + Theme Switch */}
+        {/* Prominent Dixy AI Trigger + Region Switcher + Theme Switch */}
         <div className="flex items-center gap-1.5 sm:gap-2.5 shrink-0">
+          <button
+            type="button"
+            onClick={onOpenDixy}
+            aria-label="Open Dixy AI Music Assistant"
+            className={`h-9 px-2.5 sm:px-3.5 rounded-full inline-flex items-center gap-1.5 text-xs font-semibold active:scale-95 transition-all whitespace-nowrap shrink-0 ${
+              isDixyActive
+                ? 'bg-[#FF4D2E] text-white shadow-sm'
+                : 'bg-[#FF4D2E]/12 border border-[#FF4D2E]/30 text-[#FF4D2E] hover:bg-[#FF4D2E]/20'
+            }`}
+          >
+            <Sparkles className="w-3.5 h-3.5 shrink-0" />
+            <span>Dixy</span>
+            <span className="hidden sm:inline">AI</span>
+          </button>
+
           <div
             className="hidden lg:flex items-center gap-0.5 p-1 rounded-full ios-glass-pill"
             role="group"

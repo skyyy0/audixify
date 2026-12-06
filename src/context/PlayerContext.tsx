@@ -251,6 +251,16 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
   const currentTrackRef = useRef<Track | null>(null);
   const streamInfoRef = useRef<StreamResolution | null>(null);
   const toastTimerRef = useRef<number | null>(null);
+  const userPausedRef = useRef(false);
+  const queueRef = useRef<Track[]>([]);
+  const queueIndexRef = useRef(-1);
+  const shuffleRef = useRef(false);
+  const streamPrefetchCacheRef = useRef<
+    Map<string, { resolved: StreamResolution; fetchedAt: number }>
+  >(new Map());
+  const prefetchInflightRef = useRef<Set<string>>(new Set());
+  const stallWatchdogRef = useRef<number | null>(null);
+  const lastPositionStateSyncRef = useRef(0);
 
   const [currentTrack, setCurrentTrack] = useState<Track | null>(null);
   const [queue, setQueue] = useState<Track[]>([]);
@@ -345,6 +355,18 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
   }, [currentTrack]);
 
   useEffect(() => {
+    queueRef.current = queue;
+  }, [queue]);
+
+  useEffect(() => {
+    queueIndexRef.current = queueIndex;
+  }, [queueIndex]);
+
+  useEffect(() => {
+    shuffleRef.current = shuffle;
+  }, [shuffle]);
+
+  useEffect(() => {
     streamInfoRef.current = streamInfo;
   }, [streamInfo]);
 
@@ -363,6 +385,68 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
   useEffect(() => {
     sleepAfterTrackRef.current = sleepAfterTrack;
   }, [sleepAfterTrack]);
+
+  const syncMediaSessionPosition = useCallback((positionSec: number, durationSec: number, playing: boolean) => {
+    if (typeof navigator === 'undefined' || !('mediaSession' in navigator)) return;
+    if (typeof navigator.mediaSession.setPositionState !== 'function') return;
+    if (!Number.isFinite(durationSec) || durationSec <= 0) return;
+    const safePos = Math.max(0, Math.min(durationSec, Number.isFinite(positionSec) ? positionSec : 0));
+    try {
+      navigator.mediaSession.setPositionState({
+        duration: durationSec,
+        playbackRate: playing ? eqSettingsRef.current.playbackRate || 1 : 0,
+        position: safePos,
+      });
+    } catch {}
+  }, []);
+
+  const prefetchNextTrackStream = useCallback((positionSec: number, durationSec: number) => {
+    if (!Number.isFinite(durationSec) || durationSec <= 25) return;
+    if (positionSec / durationSec < 0.65 && durationSec - positionSec > 25) return;
+    if (shuffleRef.current) return;
+
+    const q = queueRef.current;
+    if (q.length <= 1) return;
+    let nextIdx = queueIndexRef.current + 1;
+    if (nextIdx >= q.length) {
+      if (repeatRef.current === 'all') nextIdx = 0;
+      else return;
+    }
+    const nextItem = q[nextIdx];
+    if (!nextItem?.id) return;
+
+    const existing = streamPrefetchCacheRef.current.get(nextItem.id);
+    if (existing && Date.now() - existing.fetchedAt < 210_000) return;
+    if (prefetchInflightRef.current.has(nextItem.id)) return;
+
+    prefetchInflightRef.current.add(nextItem.id);
+    const qs = new URLSearchParams({
+      title: nextItem.title,
+      artist: nextItem.artist,
+      durationSec: String(nextItem.durationSec || 0),
+    });
+    if (nextItem.scTrackId) qs.set('scTrackId', String(nextItem.scTrackId));
+    if (nextItem.previewUrl) qs.set('previewUrl', nextItem.previewUrl);
+
+    void apiFetch(`/api/stream?${qs.toString()}`)
+      .then(async (res) => {
+        if (!res.ok) return;
+        const resolved = (await res.json()) as StreamResolution;
+        if (!resolved?.streamUrl) return;
+        if (streamPrefetchCacheRef.current.size >= 8) {
+          const oldestKey = streamPrefetchCacheRef.current.keys().next().value;
+          if (oldestKey) streamPrefetchCacheRef.current.delete(oldestKey);
+        }
+        streamPrefetchCacheRef.current.set(nextItem.id, {
+          resolved,
+          fetchedAt: Date.now(),
+        });
+      })
+      .catch(() => {})
+      .finally(() => {
+        prefetchInflightRef.current.delete(nextItem.id);
+      });
+  }, []);
 
   useEffect(() => {
     const root = document.documentElement;
@@ -595,6 +679,7 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
     const ms = sleepEndsAt - Date.now();
     if (ms <= 0) {
       setSleepEndsAt(null);
+      userPausedRef.current = true;
       audioRef.current?.pause();
       setIsPlaying(false);
       showToast('Sleep timer paused playback');
@@ -602,6 +687,7 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
     }
     const id = window.setTimeout(() => {
       setSleepEndsAt(null);
+      userPausedRef.current = true;
       audioRef.current?.pause();
       setIsPlaying(false);
       showToast('Sleep timer paused playback');
@@ -717,7 +803,12 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
             const activeTrack = currentTrackRef.current;
             if (activeTrack && player.getPlayerState() === 1 && delta > 0 && delta <= 2.5) {
               recordListeningSeconds(activeTrack, delta);
+              prefetchNextTrackStream(t, d);
               const now = Date.now();
+              if (now - lastPositionStateSyncRef.current >= 4000) {
+                lastPositionStateSyncRef.current = now;
+                syncMediaSessionPosition(t, d, true);
+              }
               if (now - lastStatsBumpRef.current >= 10000) {
                 lastStatsBumpRef.current = now;
                 setStatsVersion((v) => v + 1);
@@ -890,6 +981,11 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
     async (track: Track, startInVideoMode = false) => {
       const audio = audioRef.current;
       const seq = ++requestSeqRef.current;
+      if (stallWatchdogRef.current !== null) {
+        window.clearTimeout(stallWatchdogRef.current);
+        stallWatchdogRef.current = null;
+      }
+      userPausedRef.current = startInVideoMode;
       destroyHls();
       stopYtPlayer();
       cancelVolumeFade();
@@ -923,53 +1019,61 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
       if (!audio) return;
 
       try {
-        const qs = new URLSearchParams({
-          title: track.title,
-          artist: track.artist,
-          durationSec: String(track.durationSec || 0),
-        });
-        if (track.scTrackId) qs.set('scTrackId', String(track.scTrackId));
-        if (track.previewUrl) qs.set('previewUrl', track.previewUrl);
-
-        let res = await apiFetch(`/api/stream?${qs.toString()}`);
-        if (seq !== requestSeqRef.current) return;
-
-        if (!res.ok && (res.status >= 500 || res.status === 404 || res.status === 429)) {
-          await new Promise((r) => setTimeout(r, 320));
-          if (seq !== requestSeqRef.current) return;
-          res = await apiFetch(`/api/stream?${qs.toString()}`);
-          if (seq !== requestSeqRef.current) return;
+        let resolved: StreamResolution | null = null;
+        const prefetched = streamPrefetchCacheRef.current.get(track.id);
+        if (prefetched && Date.now() - prefetched.fetchedAt < 210_000) {
+          resolved = prefetched.resolved;
+          streamPrefetchCacheRef.current.delete(track.id);
         }
 
-        let resolved: StreamResolution;
-        if (!res.ok) {
-          const rawText = await res.text().catch(() => '');
-          let errMsg = '';
-          try {
-            const errBody = JSON.parse(rawText) as { error?: string };
-            errMsg = errBody.error || '';
-          } catch {
-            errMsg = '';
-          }
+        if (!resolved) {
+          const qs = new URLSearchParams({
+            title: track.title,
+            artist: track.artist,
+            durationSec: String(track.durationSec || 0),
+          });
+          if (track.scTrackId) qs.set('scTrackId', String(track.scTrackId));
+          if (track.previewUrl) qs.set('previewUrl', track.previewUrl);
 
-          if (await tryYtMusicFallback(track, seq)) {
-            return;
-          }
+          let res = await apiFetch(`/api/stream?${qs.toString()}`);
           if (seq !== requestSeqRef.current) return;
 
-          if (track.previewUrl) {
-            resolved = {
-              streamUrl: `/api/audio-proxy?url=${encodeURIComponent(track.previewUrl)}`,
-              mode: 'audio',
-              source: 'preview',
-              fullLength: false,
-              durationSec: 30,
-            };
-          } else {
-            throw new Error(errMsg || `Unable to stream this track (HTTP ${res.status})`);
+          if (!res.ok && (res.status >= 500 || res.status === 404 || res.status === 429)) {
+            await new Promise((r) => setTimeout(r, 320));
+            if (seq !== requestSeqRef.current) return;
+            res = await apiFetch(`/api/stream?${qs.toString()}`);
+            if (seq !== requestSeqRef.current) return;
           }
-        } else {
-          resolved = (await res.json()) as StreamResolution;
+
+          if (!res.ok) {
+            const rawText = await res.text().catch(() => '');
+            let errMsg = '';
+            try {
+              const errBody = JSON.parse(rawText) as { error?: string };
+              errMsg = errBody.error || '';
+            } catch {
+              errMsg = '';
+            }
+
+            if (await tryYtMusicFallback(track, seq)) {
+              return;
+            }
+            if (seq !== requestSeqRef.current) return;
+
+            if (track.previewUrl) {
+              resolved = {
+                streamUrl: `/api/audio-proxy?url=${encodeURIComponent(track.previewUrl)}`,
+                mode: 'audio',
+                source: 'preview',
+                fullLength: false,
+                durationSec: 30,
+              };
+            } else {
+              throw new Error(errMsg || `Unable to stream this track (HTTP ${res.status})`);
+            }
+          } else {
+            resolved = (await res.json()) as StreamResolution;
+          }
         }
         if (seq !== requestSeqRef.current) return;
 
@@ -996,7 +1100,19 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
           const { default: HlsLib } = await import('hls.js');
           if (seq !== requestSeqRef.current) return;
           if (HlsLib.isSupported()) {
-            const hls = new HlsLib({ enableWorker: false, lowLatencyMode: false });
+            const hls = new HlsLib({
+              enableWorker: true,
+              lowLatencyMode: false,
+              maxBufferLength: 60,
+              maxMaxBufferLength: 120,
+              backBufferLength: 30,
+              fragLoadingMaxRetry: 6,
+              manifestLoadingMaxRetry: 4,
+              levelLoadingMaxRetry: 4,
+              fragLoadingRetryDelay: 800,
+            });
+            let networkRecoveryAttempts = 0;
+            let mediaRecoveryAttempts = 0;
             hlsRef.current = hls;
             hls.loadSource(resolved.streamUrl);
             hls.attachMedia(audio);
@@ -1016,6 +1132,16 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
             });
             hls.on(HlsLib.Events.ERROR, (_event, data) => {
               if (!data.fatal || seq !== requestSeqRef.current) return;
+              if (data.type === HlsLib.ErrorTypes.NETWORK_ERROR && networkRecoveryAttempts < 2) {
+                networkRecoveryAttempts += 1;
+                hls.startLoad();
+                return;
+              }
+              if (data.type === HlsLib.ErrorTypes.MEDIA_ERROR && mediaRecoveryAttempts < 1) {
+                mediaRecoveryAttempts += 1;
+                hls.recoverMediaError();
+                return;
+              }
               destroyHls();
               void tryYtMusicFallback(track, seq).then((ytOk) => {
                 if (ytOk || seq !== requestSeqRef.current) return;
@@ -1087,6 +1213,7 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
       setMediaModeState(mode);
       const audio = audioRef.current;
       if (mode === 'video') {
+        userPausedRef.current = true;
         if (ytActiveRef.current && ytPlayerRef.current) {
           try {
             ytPlayerRef.current.pauseVideo();
@@ -1099,6 +1226,7 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
           void fetchMvForTrack(currentTrack);
         }
       } else {
+        userPausedRef.current = false;
         if (ytActiveRef.current && ytPlayerRef.current) {
           try {
             if (mutedRef.current) ytPlayerRef.current.mute();
@@ -1198,6 +1326,7 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
     }
     if (queue.length === 0) return;
     if (repeat === 'one' && currentTrack) {
+      userPausedRef.current = false;
       if (ytActiveRef.current && ytPlayerRef.current) {
         ytPlayerRef.current.seekTo(0, true);
         ytPlayerRef.current.playVideo();
@@ -1256,14 +1385,82 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
     nextTrackRef.current = nextTrack;
   }, [nextTrack]);
 
-  // Attach listeners to mounted <audio ref={audioRef}> element
+  // Attach listeners to mounted <video ref={audioRef}> element
   useEffect(() => {
     const audio = audioRef.current;
     if (!audio) return;
     audio.volume = mutedRef.current ? 0 : volumeRef.current;
     audio.muted = mutedRef.current;
 
+    const clearStallWatchdog = () => {
+      if (stallWatchdogRef.current !== null) {
+        window.clearTimeout(stallWatchdogRef.current);
+        stallWatchdogRef.current = null;
+      }
+    };
+
+    const scheduleStallWatchdog = () => {
+      if (userPausedRef.current || mediaModeRef.current === 'video' || ytActiveRef.current) return;
+      clearStallWatchdog();
+      const seqAtStall = requestSeqRef.current;
+      const trackAtStall = currentTrackRef.current;
+      stallWatchdogRef.current = window.setTimeout(() => {
+        stallWatchdogRef.current = null;
+        if (
+          seqAtStall !== requestSeqRef.current ||
+          userPausedRef.current ||
+          mediaModeRef.current === 'video' ||
+          ytActiveRef.current ||
+          !trackAtStall
+        ) {
+          return;
+        }
+        if (!audio.paused && audio.readyState >= 3) return;
+        if (hlsRef.current) {
+          try {
+            hlsRef.current.startLoad();
+          } catch {}
+        }
+        if (!audio.paused) {
+          void audio.play().catch(() => {});
+        }
+        // If still stuck without data after nudge, refresh stream URL and resume position
+        const resumeAt = Math.max(0, lastAudioTimeRef.current || audio.currentTime || 0);
+        const qs = new URLSearchParams({
+          title: trackAtStall.title,
+          artist: trackAtStall.artist,
+          durationSec: String(trackAtStall.durationSec || 0),
+        });
+        if (trackAtStall.scTrackId) qs.set('scTrackId', String(trackAtStall.scTrackId));
+        if (trackAtStall.previewUrl) qs.set('previewUrl', trackAtStall.previewUrl);
+
+        void apiFetch(`/api/stream?${qs.toString()}`)
+          .then(async (res) => {
+            if (!res.ok || seqAtStall !== requestSeqRef.current) return;
+            const fresh = (await res.json()) as StreamResolution;
+            if (seqAtStall !== requestSeqRef.current || fresh.mode !== 'audio') return;
+            setStreamInfo(fresh);
+            audio.src = fresh.streamUrl;
+            audio.load();
+            if (resumeAt > 1) {
+              const seekOnce = () => {
+                audio.removeEventListener('loadedmetadata', seekOnce);
+                try {
+                  audio.currentTime = resumeAt;
+                } catch {}
+              };
+              audio.addEventListener('loadedmetadata', seekOnce);
+            }
+            if (!userPausedRef.current && mediaModeRef.current === 'audio') {
+              void audio.play().catch(() => {});
+            }
+          })
+          .catch(() => {});
+      }, 7500);
+    };
+
     const onPlay = () => {
+      clearStallWatchdog();
       audio.muted = mutedRef.current;
       audio.playbackRate = eqSettingsRef.current.playbackRate;
       if (fadeSecondsRef.current > 0 && audio.currentTime < 1.5) {
@@ -1271,9 +1468,8 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
       } else {
         audio.volume = mutedRef.current ? 0 : volumeRef.current;
       }
-      const isLitePerf =
-        typeof document !== 'undefined' && document.documentElement.dataset.perf === 'lite';
-      if (eqSettingsRef.current.enabled || !isLitePerf) {
+      // Keep native hardware audio offload intact when EQ is disabled so mobile Chrome background/lockscreen playback stays uninterrupted
+      if (eqSettingsRef.current.enabled) {
         if (!eqEngineRef.current) eqEngineRef.current = new WebAudioEqualizerEngine();
         if (eqEngineRef.current.ensureInitialized(audio)) {
           eqEngineRef.current.applySettings(eqSettingsRef.current);
@@ -1292,12 +1488,24 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
       setStreamError(null);
     };
     const onPause = () => {
+      clearStallWatchdog();
       cancelVolumeFade();
       setIsPlaying(false);
+      syncMediaSessionPosition(audio.currentTime || 0, audio.duration || 0, false);
     };
-    const onWaiting = () => setIsBuffering(true);
-    const onCanPlay = () => setIsBuffering(false);
+    const onWaiting = () => {
+      setIsBuffering(true);
+      scheduleStallWatchdog();
+    };
+    const onStalled = () => {
+      scheduleStallWatchdog();
+    };
+    const onCanPlay = () => {
+      clearStallWatchdog();
+      setIsBuffering(false);
+    };
     const onPlaying = () => {
+      clearStallWatchdog();
       audio.muted = mutedRef.current;
       if (fadeRafRef.current === null) {
         audio.volume = mutedRef.current ? 0 : volumeRef.current;
@@ -1309,37 +1517,48 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
     };
     const onTimeUpdate = () => {
       const t = audio.currentTime || 0;
+      const d = Number.isFinite(audio.duration) && audio.duration > 0 ? audio.duration : 0;
       setCurrentTime(t);
       const delta = t - lastAudioTimeRef.current;
       lastAudioTimeRef.current = t;
       const activeTrack = currentTrackRef.current;
-      if (activeTrack && !audio.paused && delta > 0 && delta <= 2.5) {
-        recordListeningSeconds(activeTrack, delta);
+      if (activeTrack && !audio.paused) {
+        prefetchNextTrackStream(t, d);
         const now = Date.now();
-        if (now - lastStatsBumpRef.current >= 10000) {
-          lastStatsBumpRef.current = now;
-          setStatsVersion((v) => v + 1);
+        if (now - lastPositionStateSyncRef.current >= 4000) {
+          lastPositionStateSyncRef.current = now;
+          syncMediaSessionPosition(t, d, true);
+        }
+        if (delta > 0 && delta <= 2.5) {
+          recordListeningSeconds(activeTrack, delta);
+          if (now - lastStatsBumpRef.current >= 10000) {
+            lastStatsBumpRef.current = now;
+            setStatsVersion((v) => v + 1);
+          }
         }
       }
     };
     const onDurationChange = () => {
       if (Number.isFinite(audio.duration) && audio.duration > 0) {
         setDuration(audio.duration);
+        syncMediaSessionPosition(audio.currentTime || 0, audio.duration, !audio.paused);
       }
     };
     const onEnded = () => {
-      if (!autoplayRef.current && repeat === 'off' && !sleepAfterTrackRef.current) {
+      clearStallWatchdog();
+      if (!autoplayRef.current && repeatRef.current === 'off' && !sleepAfterTrackRef.current) {
         setIsPlaying(false);
         return;
       }
       nextTrackRef.current();
     };
     const onError = () => {
+      clearStallWatchdog();
       if (!audio.currentSrc || ytActiveRef.current) return;
       const track = currentTrackRef.current;
       const activeStream = streamInfoRef.current;
       const seqAtErr = requestSeqRef.current;
-      if (track && activeStream?.source !== 'ytmusic' && activeStream?.source !== 'preview') {
+      if (track && activeStream?.mode !== 'ytmusic' && activeStream?.source !== 'preview') {
         void tryYtMusicFallback(track, seqAtErr).then((ytOk) => {
           if (ytOk || seqAtErr !== requestSeqRef.current) return;
           if (track.previewUrl) {
@@ -1370,30 +1589,60 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
       setStreamError('Audio interrupted — tap Play or switch to Video MV');
     };
 
+    const onVisibilityChange = () => {
+      if (document.visibilityState !== 'visible') return;
+      if (eqSettingsRef.current.enabled) {
+        eqEngineRef.current?.resume();
+      }
+      if (
+        !userPausedRef.current &&
+        mediaModeRef.current === 'audio' &&
+        !ytActiveRef.current &&
+        audio.paused &&
+        audio.currentSrc &&
+        !audio.ended &&
+        currentTrackRef.current
+      ) {
+        void audio.play().catch(() => {});
+      }
+    };
+
     audio.addEventListener('play', onPlay);
     audio.addEventListener('pause', onPause);
     audio.addEventListener('waiting', onWaiting);
+    audio.addEventListener('stalled', onStalled);
     audio.addEventListener('canplay', onCanPlay);
     audio.addEventListener('playing', onPlaying);
     audio.addEventListener('timeupdate', onTimeUpdate);
     audio.addEventListener('durationchange', onDurationChange);
     audio.addEventListener('ended', onEnded);
     audio.addEventListener('error', onError);
+    document.addEventListener('visibilitychange', onVisibilityChange);
 
     return () => {
+      clearStallWatchdog();
       destroyHls();
       audio.pause();
       audio.removeEventListener('play', onPlay);
       audio.removeEventListener('pause', onPause);
       audio.removeEventListener('waiting', onWaiting);
+      audio.removeEventListener('stalled', onStalled);
       audio.removeEventListener('canplay', onCanPlay);
       audio.removeEventListener('playing', onPlaying);
       audio.removeEventListener('timeupdate', onTimeUpdate);
       audio.removeEventListener('durationchange', onDurationChange);
       audio.removeEventListener('ended', onEnded);
       audio.removeEventListener('error', onError);
+      document.removeEventListener('visibilitychange', onVisibilityChange);
     };
-  }, [destroyHls]);
+  }, [
+    cancelVolumeFade,
+    destroyHls,
+    prefetchNextTrackStream,
+    runVolumeFadeIn,
+    syncMediaSessionPosition,
+    tryYtMusicFallback,
+  ]);
 
   useEffect(() => {
     if (audioRef.current) {
@@ -1421,33 +1670,91 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
       artist: currentTrack.artist,
       album: currentTrack.album,
       artwork: currentTrack.artwork
-        ? [{ src: currentTrack.artwork, sizes: '512x512', type: 'image/jpeg' }]
+        ? [
+            { src: currentTrack.artwork, sizes: '256x256', type: 'image/jpeg' },
+            { src: currentTrack.artwork, sizes: '512x512', type: 'image/jpeg' },
+          ]
         : [],
     });
 
-    // Keep the OS/Chrome media controls in sync with the real playback state.
-    // Without this, Chrome can keep showing "playing" after the stream ended
-    // and the media controls stop responding (the "Chrome music mati" case).
     try {
       navigator.mediaSession.playbackState = isPlaying ? 'playing' : 'paused';
     } catch {}
 
-    navigator.mediaSession.setActionHandler('play', () => {
+    const safeSetHandler = (
+      action: MediaSessionAction,
+      handler: MediaSessionActionHandler | null,
+    ) => {
+      try {
+        navigator.mediaSession.setActionHandler(action, handler);
+      } catch {}
+    };
+
+    safeSetHandler('play', () => {
+      userPausedRef.current = false;
       if (ytActiveRef.current && ytPlayerRef.current) {
         ytPlayerRef.current.playVideo();
       } else {
         void audioRef.current?.play();
       }
     });
-    navigator.mediaSession.setActionHandler('pause', () => {
+    safeSetHandler('pause', () => {
+      userPausedRef.current = true;
       if (ytActiveRef.current && ytPlayerRef.current) {
         ytPlayerRef.current.pauseVideo();
       } else {
         audioRef.current?.pause();
       }
     });
-    navigator.mediaSession.setActionHandler('previoustrack', () => prevTrack());
-    navigator.mediaSession.setActionHandler('nexttrack', () => nextTrack());
+    safeSetHandler('stop', () => {
+      userPausedRef.current = true;
+      if (ytActiveRef.current && ytPlayerRef.current) {
+        ytPlayerRef.current.pauseVideo();
+      } else {
+        audioRef.current?.pause();
+      }
+    });
+    safeSetHandler('previoustrack', () => prevTrack());
+    safeSetHandler('nexttrack', () => nextTrack());
+    safeSetHandler('seekto', (details) => {
+      if (typeof details.seekTime !== 'number' || !Number.isFinite(details.seekTime)) return;
+      const target = Math.max(0, details.seekTime);
+      if (ytActiveRef.current && ytPlayerRef.current) {
+        try {
+          ytPlayerRef.current.seekTo(target, true);
+          setCurrentTime(target);
+        } catch {}
+      } else if (audioRef.current) {
+        audioRef.current.currentTime = target;
+        setCurrentTime(audioRef.current.currentTime);
+      }
+    });
+    safeSetHandler('seekbackward', (details) => {
+      const offset = details.seekOffset || 10;
+      if (ytActiveRef.current && ytPlayerRef.current) {
+        try {
+          const next = Math.max(0, (ytPlayerRef.current.getCurrentTime() || 0) - offset);
+          ytPlayerRef.current.seekTo(next, true);
+          setCurrentTime(next);
+        } catch {}
+      } else if (audioRef.current) {
+        audioRef.current.currentTime = Math.max(0, (audioRef.current.currentTime || 0) - offset);
+        setCurrentTime(audioRef.current.currentTime);
+      }
+    });
+    safeSetHandler('seekforward', (details) => {
+      const offset = details.seekOffset || 10;
+      if (ytActiveRef.current && ytPlayerRef.current) {
+        try {
+          const next = (ytPlayerRef.current.getCurrentTime() || 0) + offset;
+          ytPlayerRef.current.seekTo(next, true);
+          setCurrentTime(next);
+        } catch {}
+      } else if (audioRef.current) {
+        audioRef.current.currentTime = (audioRef.current.currentTime || 0) + offset;
+        setCurrentTime(audioRef.current.currentTime);
+      }
+    });
   }, [currentTrack, prevTrack, nextTrack, isPlaying]);
 
   // Release the media session when the app is torn down so Chrome/OS media
@@ -1472,8 +1779,10 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
     if (ytActiveRef.current && ytPlayerRef.current) {
       try {
         if (ytPlayerRef.current.getPlayerState() === 1) {
+          userPausedRef.current = true;
           ytPlayerRef.current.pauseVideo();
         } else {
+          userPausedRef.current = false;
           ytPlayerRef.current.playVideo();
         }
       } catch {}
@@ -1481,30 +1790,37 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
     }
     if (!audio) return;
     if (audio.paused) {
+      userPausedRef.current = false;
       audio.muted = mutedRef.current;
       audio.volume = mutedRef.current ? 0 : volumeRef.current;
       void audio.play().catch(() => {
         setStreamError('Unable to start audio playback');
       });
     } else {
+      userPausedRef.current = true;
       audio.pause();
     }
   }, [currentTrack, mediaMode, setMediaMode]);
 
-  const seekTo = useCallback((seconds: number) => {
-    const target = Math.max(0, seconds);
-    if (ytActiveRef.current && ytPlayerRef.current) {
-      try {
-        ytPlayerRef.current.seekTo(target, true);
-        setCurrentTime(target);
-      } catch {}
-      return;
-    }
-    const audio = audioRef.current;
-    if (!audio) return;
-    audio.currentTime = target;
-    setCurrentTime(audio.currentTime);
-  }, []);
+  const seekTo = useCallback(
+    (seconds: number) => {
+      const target = Math.max(0, seconds);
+      if (ytActiveRef.current && ytPlayerRef.current) {
+        try {
+          ytPlayerRef.current.seekTo(target, true);
+          setCurrentTime(target);
+          syncMediaSessionPosition(target, ytPlayerRef.current.getDuration() || 0, isPlaying);
+        } catch {}
+        return;
+      }
+      const audio = audioRef.current;
+      if (!audio) return;
+      audio.currentTime = target;
+      setCurrentTime(audio.currentTime);
+      syncMediaSessionPosition(audio.currentTime, audio.duration || 0, !audio.paused);
+    },
+    [isPlaying, syncMediaSessionPosition],
+  );
 
   const setVolume = useCallback((vol: number) => {
     const clamped = Math.max(0, Math.min(1, vol));

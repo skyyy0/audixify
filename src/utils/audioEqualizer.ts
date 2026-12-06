@@ -166,6 +166,12 @@ export class WebAudioEqualizerEngine {
       this.analyser = analyser;
       this.attachedEl = audioEl;
 
+      ctx.onstatechange = () => {
+        if (ctx.state === 'suspended' && this.attachedEl && !this.attachedEl.paused) {
+          void ctx.resume().catch(() => {});
+        }
+      };
+
       if (ctx.state === 'suspended') {
         void ctx.resume().catch(() => {});
       }

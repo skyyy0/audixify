@@ -9,7 +9,7 @@ export interface Track {
   artwork: string;
   region: 'ID' | 'ASIA' | 'GLOBAL';
   genre: string;
-  source: 'ytmusic' | 'itunes' | 'deezer' | 'soundcloud';
+  source: 'ytmusic' | 'itunes' | 'deezer' | 'soundcloud' | 'spotify';
   previewUrl?: string;
   scTrackId?: number;
   releaseYear?: string;
@@ -176,4 +176,39 @@ export interface LyricSearchHit {
 export interface LyricSearchPayload {
   query: string;
   hits: LyricSearchHit[];
+}
+
+export type DixyModelId =
+  | 'glm-5.3-flash'
+  | 'deepseek-v4.1-flash-1017'
+  | 'gpt-6-luna';
+
+export type DixyCommandAction =
+  | 'play'
+  | 'queue'
+  | 'recommend'
+  | 'search'
+  | 'pause'
+  | 'resume'
+  | 'next'
+  | 'previous'
+  | 'none';
+
+export interface DixySuggestedTrack {
+  title: string;
+  artist: string;
+  reason?: string;
+}
+
+export interface DixyCommand {
+  action: DixyCommandAction;
+  query?: string;
+  tracks?: DixySuggestedTrack[];
+}
+
+export interface DixyChatResponse {
+  reply: string;
+  model: DixyModelId;
+  command: DixyCommand;
+  resolvedTracks: Track[];
 }

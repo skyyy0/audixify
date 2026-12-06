@@ -12,7 +12,7 @@ export function LiveSpectrumBars({
   active: activeOverride,
   className = '',
 }: LiveSpectrumBarsProps) {
-  const { isPlaying, mediaMode, nowPlayingOpen, getSpectrumBins, streamInfo } = usePlayer();
+  const { isPlaying, mediaMode, nowPlayingOpen, getSpectrumBins, streamInfo, eqSettings } = usePlayer();
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const [hasSignal, setHasSignal] = useState(false);
 
@@ -21,6 +21,7 @@ export function LiveSpectrumBars({
 
   const shouldRender =
     !isLitePerf &&
+    eqSettings.enabled &&
     mediaMode === 'audio' &&
     streamInfo?.mode !== 'ytmusic' &&
     (activeOverride !== undefined ? activeOverride : variant === 'stage' || nowPlayingOpen);

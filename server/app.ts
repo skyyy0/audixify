@@ -19,6 +19,16 @@ import {
   searchTracksByLyrics,
 } from './scraper.ts';
 import {
+  DEFAULT_DIXY_MODEL,
+  isValidDixyModel,
+  DIXY_MODELS,
+  DixyConfigError,
+  DixyUpstreamError,
+  runDixyChat,
+  type DixyInputMessage,
+  type DixyPlaybackContext,
+} from './dixy.ts';
+import {
   antiBotApiGuard,
   issueCaptchaChallenge,
   issueShieldChallenge,
@@ -27,6 +37,34 @@ import {
   signMediaTargetParams,
   verifyCaptchaChallenge,
 } from './security.ts';
+
+async function fetchMediaWithRetry(
+  url: string,
+  headers: Record<string, string>,
+  timeoutMs = 25000,
+): Promise<Response> {
+  let lastErr: unknown;
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      const upstream = await fetch(url, {
+        headers,
+        signal: AbortSignal.timeout(timeoutMs),
+      });
+      if (upstream.status >= 500 && attempt === 0) {
+        void upstream.body?.cancel().catch(() => {});
+        await new Promise((r) => setTimeout(r, 180));
+        continue;
+      }
+      return upstream;
+    } catch (err) {
+      lastErr = err;
+      if (attempt === 0) {
+        await new Promise((r) => setTimeout(r, 180));
+      }
+    }
+  }
+  throw lastErr instanceof Error ? lastErr : new Error('Upstream media fetch failed');
+}
 
 function signProxyStreamUrl(streamUrl: string | null): string | null {
   if (!streamUrl) return streamUrl;
@@ -324,6 +362,104 @@ export function createApiApp(): express.Express {
     }
   });
 
+  app.get('/api/ai/models', antiBotApiGuard, (_req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({
+      models: DIXY_MODELS,
+      defaultModel: DEFAULT_DIXY_MODEL,
+      configured: Boolean(process.env.FREEMODEL_API_KEY?.trim()),
+    });
+  });
+
+  app.post('/api/ai/chat', antiBotApiGuard, async (req, res) => {
+    try {
+      const body = (req.body ?? {}) as {
+        messages?: unknown;
+        model?: unknown;
+        context?: unknown;
+      };
+
+      if (!Array.isArray(body.messages) || body.messages.length === 0) {
+        res.status(400).json({ error: 'Pesan percakapan tidak boleh kosong.' });
+        return;
+      }
+
+      const sanitizedMessages: DixyInputMessage[] = [];
+      for (const item of body.messages.slice(-18)) {
+        if (!item || typeof item !== 'object') continue;
+        const rec = item as { role?: unknown; content?: unknown };
+        const role = rec.role === 'assistant' ? 'assistant' : rec.role === 'user' ? 'user' : null;
+        const content = typeof rec.content === 'string' ? rec.content.trim().slice(0, 1500) : '';
+        if (role && content) {
+          sanitizedMessages.push({ role, content });
+        }
+      }
+
+      if (sanitizedMessages.length === 0 || sanitizedMessages[sanitizedMessages.length - 1].role !== 'user') {
+        res.status(400).json({ error: 'Pesan user terakhir wajib diisi.' });
+        return;
+      }
+
+      const model = isValidDixyModel(body.model) ? body.model : DEFAULT_DIXY_MODEL;
+
+      let playbackContext: DixyPlaybackContext | undefined;
+      if (body.context && typeof body.context === 'object') {
+        const ctx = body.context as {
+          currentTrack?: { title?: unknown; artist?: unknown };
+          isPlaying?: unknown;
+          recentTitles?: unknown;
+        };
+        const title =
+          typeof ctx.currentTrack?.title === 'string'
+            ? ctx.currentTrack.title.trim().slice(0, 120)
+            : '';
+        const artist =
+          typeof ctx.currentTrack?.artist === 'string'
+            ? ctx.currentTrack.artist.trim().slice(0, 120)
+            : '';
+        const recentTitles = Array.isArray(ctx.recentTitles)
+          ? ctx.recentTitles
+              .filter((t): t is string => typeof t === 'string')
+              .map((t) => t.trim().slice(0, 80))
+              .filter(Boolean)
+              .slice(0, 5)
+          : undefined;
+        playbackContext = {
+          ...(title ? { currentTrack: { title, artist } } : {}),
+          isPlaying: Boolean(ctx.isPlaying),
+          ...(recentTitles && recentTitles.length > 0 ? { recentTitles } : {}),
+        };
+      }
+
+      const result = await runDixyChat({
+        messages: sanitizedMessages,
+        model,
+        context: playbackContext,
+      });
+
+      res.setHeader('Cache-Control', 'no-store');
+      res.json(result);
+    } catch (err) {
+      if (err instanceof DixyConfigError) {
+        res.status(503).json({
+          error: err.message,
+          code: err.code,
+        });
+        return;
+      }
+      if (err instanceof DixyUpstreamError) {
+        res.status(502).json({
+          error: err.message,
+          code: err.code,
+        });
+        return;
+      }
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Gagal memproses permintaan Dixy.',
+      });
+    }
+  });
+
   const audioCacheDir = '/tmp/audixify_audio';
   try {
     fs.mkdirSync(audioCacheDir, { recursive: true });
@@ -575,10 +711,7 @@ export function createApiApp(): express.Express {
       if (targetHost.endsWith('dailymotion.com') || targetHost.endsWith('dmcdn.net')) {
         upstreamHeaders.Referer = 'https://www.dailymotion.com/';
       }
-      const upstream = await fetch(targetUrl, {
-        headers: upstreamHeaders,
-        signal: AbortSignal.timeout(15000),
-      });
+      const upstream = await fetchMediaWithRetry(targetUrl, upstreamHeaders, 25000);
 
       if (!isValidExternalMediaUrl(upstream.url)) {
         res.status(403).send('Redirect target not allowed');
@@ -630,7 +763,7 @@ export function createApiApp(): express.Express {
       res.setHeader('Content-Type', contentType || 'audio/mp4');
       const contentLength = upstream.headers.get('content-length');
       if (contentLength) res.setHeader('Content-Length', contentLength);
-      res.setHeader('Cache-Control', 'public, max-age=3600');
+      res.setHeader('Cache-Control', 'public, max-age=3600, no-transform');
 
       if (upstream.body) {
         const nodeStream = Readable.fromWeb(upstream.body as Parameters<typeof Readable.fromWeb>[0]);
@@ -680,10 +813,7 @@ export function createApiApp(): express.Express {
         headers.Range = req.headers.range;
       }
 
-      const upstream = await fetch(targetUrl, {
-        headers,
-        signal: AbortSignal.timeout(15000),
-      });
+      const upstream = await fetchMediaWithRetry(targetUrl, headers, 25000);
 
       if (!isValidExternalMediaUrl(upstream.url)) {
         res.status(403).send('Redirect target not allowed');
@@ -698,6 +828,14 @@ export function createApiApp(): express.Express {
       }
       if (!upstream.headers.get('content-type')) {
         res.setHeader('Content-Type', 'audio/mpeg');
+      }
+      if (!upstream.headers.get('accept-ranges')) {
+        res.setHeader('Accept-Ranges', 'bytes');
+      }
+      if (upstream.status === 200 && !upstream.headers.get('content-range')) {
+        res.setHeader('Cache-Control', 'public, max-age=1800, no-transform');
+      } else {
+        res.setHeader('Cache-Control', 'no-transform');
       }
 
       if (upstream.body) {

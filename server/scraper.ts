@@ -120,6 +120,9 @@ const ALLOWED_MEDIA_HOST_SUFFIXES = [
   'biliapi.net',
   'hdslb.com',
   'akamaized.net',
+  'scdn.co',
+  'spotifycdn.com',
+  'googlevideo.com',
 ];
 
 export function isValidExternalMediaUrl(rawUrl: string): boolean {
@@ -438,41 +441,63 @@ async function scrapeYTMusicSearch(
   gl: 'ID' | 'KR' | 'JP' | 'US' = 'ID',
   regionTag: 'ID' | 'ASIA' | 'GLOBAL' = 'GLOBAL',
 ): Promise<Track[]> {
-  return withCache(`ytm_search:${gl}:${query}`, 10 * 60 * 1000, async () => {
-    const body = {
-      context: {
-        client: {
-          clientName: 'WEB_REMIX',
-          clientVersion: '1.20241101.01.00',
-          hl: gl === 'ID' ? 'id' : 'en',
-          gl,
+  return withCache(`ytm_search_v2:${gl}:${query}`, 10 * 60 * 1000, async () => {
+    const runSearch = async (withSongsFilter: boolean) => {
+      const body: Record<string, unknown> = {
+        context: {
+          client: {
+            clientName: 'WEB_REMIX',
+            clientVersion: '1.20250219.01.00',
+            hl: gl === 'ID' ? 'id' : 'en',
+            gl,
+          },
         },
-      },
-      query,
-      params: 'EgWKAQIIAWoMEAMQBBAJEAoQBRAV', // Songs filter
+        query,
+      };
+      if (withSongsFilter) {
+        body.params = 'EgWKAQIIAWoMEAMQBBAJEAoQBRAV';
+      }
+
+      return fetchJson<unknown>(
+        'https://music.youtube.com/youtubei/v1/search?prettyPrint=false',
+        {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Origin: 'https://music.youtube.com',
+            Referer: 'https://music.youtube.com/',
+          },
+          body: JSON.stringify(body),
+        },
+        7500,
+      );
     };
 
-    const data = await fetchJson<unknown>(
-      'https://music.youtube.com/youtubei/v1/search?prettyPrint=false',
-      {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Origin: 'https://music.youtube.com',
-          Referer: 'https://music.youtube.com/',
-        },
-        body: JSON.stringify(body),
-      },
-      7500,
-    );
-
+    let data = await runSearch(true);
     const renderers: Record<string, unknown>[] = [];
     collectYtmRenderers(data, renderers);
 
+    if (renderers.length === 0) {
+      data = await runSearch(false).catch(() => null);
+      if (data) collectYtmRenderers(data, renderers);
+    }
+
     const tracks: Track[] = [];
     for (const r of renderers) {
+      const navWatch = (
+        r.overlay as {
+          musicItemThumbnailOverlayRenderer?: {
+            content?: {
+              musicPlayButtonRenderer?: {
+                playNavigationEndpoint?: { watchEndpoint?: { videoId?: string } };
+              };
+            };
+          };
+        }
+      )?.musicItemThumbnailOverlayRenderer?.content?.musicPlayButtonRenderer?.playNavigationEndpoint
+        ?.watchEndpoint?.videoId;
       const playlistItemData = r.playlistItemData as { videoId?: string } | undefined;
-      const videoId = playlistItemData?.videoId;
+      const videoId = playlistItemData?.videoId || navWatch;
       if (!videoId) continue;
 
       const flexCols = (r.flexColumns as Array<{ musicResponsiveListItemFlexColumnRenderer?: { text?: unknown } }>) ?? [];
@@ -491,7 +516,10 @@ async function scrapeYTMusicSearch(
         }
       }
       const nonTimeParts = parts.filter(
-        (p) => !/^\d{1,2}:\d{2}(:\d{2})?$/.test(p) && !/^(Song|Video|Lagu|Single|EP)$/i.test(p) && !/plays$/i.test(p),
+        (p) =>
+          !/^\d{1,2}:\d{2}(:\d{2})?$/.test(p) &&
+          !/^(Song|Video|Lagu|Single|EP|Album|Playlist|Podcast)$/i.test(p) &&
+          !/\b(plays?|views?|ditonton|kali diputar)\b/i.test(p),
       );
       if (nonTimeParts.length >= 1) artist = nonTimeParts[0];
       if (nonTimeParts.length >= 2) album = nonTimeParts[1];
@@ -516,8 +544,295 @@ async function scrapeYTMusicSearch(
       });
     }
 
-    return tracks.slice(0, 18);
+    return tracks.slice(0, 20);
   });
+}
+
+async function scrapeYTMusicCharts(
+  gl: 'ID' | 'KR' | 'JP' | 'US' = 'ID',
+  regionTag: 'ID' | 'ASIA' | 'GLOBAL' = 'ID',
+): Promise<Track[]> {
+  return withCache(`ytm_charts:${gl}`, 20 * 60 * 1000, async () => {
+    const data = await fetchJson<unknown>(
+      'https://music.youtube.com/youtubei/v1/browse?prettyPrint=false',
+      {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Origin: 'https://music.youtube.com',
+          Referer: 'https://music.youtube.com/',
+        },
+        body: JSON.stringify({
+          context: {
+            client: {
+              clientName: 'WEB_REMIX',
+              clientVersion: '1.20250219.01.00',
+              hl: 'en',
+              gl,
+            },
+          },
+          browseId: 'FEmusic_charts',
+        }),
+      },
+      7500,
+    );
+
+    const renderers: Record<string, unknown>[] = [];
+    collectYtmRenderers(data, renderers);
+
+    const tracks: Track[] = [];
+    const seen = new Set<string>();
+    for (let i = 0; i < renderers.length; i++) {
+      const r = renderers[i];
+      const videoId = (r.playlistItemData as { videoId?: string } | undefined)?.videoId;
+      if (!videoId || seen.has(videoId)) continue;
+      const flexCols =
+        (r.flexColumns as Array<{ musicResponsiveListItemFlexColumnRenderer?: { text?: unknown } }>) ??
+        [];
+      const title = extractTextRuns(flexCols[0]?.musicResponsiveListItemFlexColumnRenderer?.text);
+      const subtext = extractTextRuns(flexCols[1]?.musicResponsiveListItemFlexColumnRenderer?.text);
+      if (!title || !subtext) continue;
+
+      const parts = subtext
+        .split('•')
+        .map((s) => s.trim())
+        .filter(
+          (p) =>
+            Boolean(p) &&
+            !/^\d{1,2}:\d{2}(:\d{2})?$/.test(p) &&
+            !/^(Song|Video|Single|EP)$/i.test(p) &&
+            !/\b(plays?|views?)\b/i.test(p),
+        );
+      const artist = parts[0] || '';
+      if (!artist) continue;
+
+      const thumbs = (
+        r.thumbnail as {
+          musicThumbnailRenderer?: { thumbnail?: { thumbnails?: Array<{ url?: string }> } };
+        }
+      )?.musicThumbnailRenderer?.thumbnail?.thumbnails;
+      const rawArt = thumbs?.[thumbs.length - 1]?.url || thumbs?.[0]?.url || '';
+      const artwork = rawArt.replace(/=w\d+-h\d+[^=]*/, '=w544-h544-l90-rj');
+
+      seen.add(videoId);
+      tracks.push({
+        id: `ytm-${videoId}`,
+        title,
+        artist,
+        album: 'YouTube Music Charts',
+        durationSec: 0,
+        artwork,
+        region: inferRegion(artist, '', regionTag),
+        genre: regionTag === 'ID' ? 'Pop Indonesia' : 'Top Charts',
+        source: 'ytmusic',
+        rank: tracks.length + 1,
+      });
+    }
+
+    return tracks.slice(0, 25);
+  });
+}
+
+// ============================================================================
+// Spotify Public Embed Scraper (Top 50 Charts + Track / Album / Playlist URLs)
+// ============================================================================
+
+interface SpotifyEmbedTrackItem {
+  uri?: string;
+  title?: string;
+  subtitle?: string;
+  isExplicit?: boolean;
+  duration?: number;
+  audioPreview?: { url?: string };
+}
+
+interface SpotifyEmbedEntity {
+  type?: string;
+  name?: string;
+  title?: string;
+  subtitle?: string;
+  releaseDate?: { isoString?: string };
+  duration?: number;
+  isExplicit?: boolean;
+  artists?: Array<{ name?: string }>;
+  audioPreview?: { url?: string };
+  coverArt?: { sources?: Array<{ url?: string; width?: number; height?: number }> };
+  visualIdentity?: { image?: Array<{ url?: string; maxWidth?: number; maxHeight?: number }> };
+  trackList?: SpotifyEmbedTrackItem[];
+}
+
+export function parseSpotifyUrlOrUri(
+  input: string,
+): { kind: 'track' | 'album' | 'playlist'; id: string } | null {
+  const urlMatch = input.match(/open\.spotify\.com\/(?:intl-[a-z-]+\/)?(track|album|playlist)\/([A-Za-z0-9]{22})/i);
+  if (urlMatch) {
+    return {
+      kind: urlMatch[1].toLowerCase() as 'track' | 'album' | 'playlist',
+      id: urlMatch[2],
+    };
+  }
+  const uriMatch = input.match(/^spotify:(track|album|playlist):([A-Za-z0-9]{22})$/i);
+  if (uriMatch) {
+    return {
+      kind: uriMatch[1].toLowerCase() as 'track' | 'album' | 'playlist',
+      id: uriMatch[2],
+    };
+  }
+  return null;
+}
+
+function pickBestSpotifyImage(entity: SpotifyEmbedEntity): string {
+  const vi = entity.visualIdentity?.image ?? [];
+  if (vi.length > 0) {
+    const sorted = [...vi].sort((a, b) => (b.maxWidth || 0) - (a.maxWidth || 0));
+    if (sorted[0]?.url) return sorted[0].url;
+  }
+  const ca = entity.coverArt?.sources ?? [];
+  if (ca.length > 0) {
+    const sorted = [...ca].sort((a, b) => (b.width || 0) - (a.width || 0));
+    if (sorted[0]?.url) return sorted[0].url;
+  }
+  return '';
+}
+
+async function fetchSpotifyOembedArtwork(spotifyUrl: string): Promise<string> {
+  return withCache(`sp_oembed:${spotifyUrl}`, 60 * 60 * 1000, async () => {
+    try {
+      const data = await fetchJson<{ thumbnail_url?: string }>(
+        `https://open.spotify.com/oembed?url=${encodeURIComponent(spotifyUrl)}`,
+        undefined,
+        3500,
+      );
+      return data.thumbnail_url || '';
+    } catch {
+      return '';
+    }
+  });
+}
+
+async function scrapeSpotifyEmbed(
+  kind: 'track' | 'album' | 'playlist',
+  id: string,
+  regionFallback: 'ID' | 'ASIA' | 'GLOBAL' = 'GLOBAL',
+  enrichTopArtworks = false,
+): Promise<{
+  entityTitle: string;
+  entitySubtitle: string;
+  artwork: string;
+  tracks: Track[];
+}> {
+  return withCache(`spotify_embed_v1:${kind}:${id}:${enrichTopArtworks ? 'art' : 'raw'}`, 20 * 60 * 1000, async () => {
+    const html = await fetchText(`https://open.spotify.com/embed/${kind}/${id}`, undefined, 6500);
+    const match = html.match(/<script id="__NEXT_DATA__"[^>]*>([\s\S]*?)<\/script>/);
+    if (!match?.[1]) {
+      throw new Error('Spotify embed metadata unavailable');
+    }
+
+    const parsed = JSON.parse(match[1]) as {
+      props?: { pageProps?: { state?: { data?: { entity?: SpotifyEmbedEntity } } } };
+    };
+    const entity = parsed.props?.pageProps?.state?.data?.entity;
+    if (!entity) {
+      throw new Error('Spotify entity missing');
+    }
+
+    const entityArtwork = pickBestSpotifyImage(entity);
+    const entityTitle = (entity.name || entity.title || 'Spotify').trim();
+    const entitySubtitle = (entity.subtitle || '').trim();
+    const releaseYear = entity.releaseDate?.isoString?.slice(0, 4);
+
+    if (kind === 'track') {
+      const artistNames =
+        (entity.artists ?? [])
+          .map((a) => a.name?.trim())
+          .filter((x): x is string => Boolean(x))
+          .join(', ') || entitySubtitle || 'Unknown Artist';
+      const previewUrl =
+        entity.audioPreview?.url && isValidExternalMediaUrl(entity.audioPreview.url)
+          ? entity.audioPreview.url
+          : undefined;
+      const singleTrack: Track = {
+        id: `spotify-${id}`,
+        title: entityTitle,
+        artist: artistNames,
+        album: 'Single',
+        durationSec: entity.duration ? Math.round(entity.duration / 1000) : 0,
+        artwork: entityArtwork,
+        region: inferRegion(artistNames, '', regionFallback),
+        genre: regionFallback === 'ID' ? 'Pop Indonesia' : 'Spotify',
+        source: 'spotify',
+        previewUrl,
+        releaseYear,
+        explicit: Boolean(entity.isExplicit),
+      };
+      return {
+        entityTitle,
+        entitySubtitle: artistNames,
+        artwork: entityArtwork,
+        tracks: [singleTrack],
+      };
+    }
+
+    const rawItems = entity.trackList ?? [];
+    const baseTracks: Track[] = rawItems
+      .filter((item) => Boolean(item.title))
+      .map((item, idx) => {
+        const spId = item.uri?.split(':').pop() || `${id}-${idx}`;
+        const artist = (item.subtitle || entitySubtitle || 'Unknown Artist').trim();
+        const previewUrl =
+          item.audioPreview?.url && isValidExternalMediaUrl(item.audioPreview.url)
+            ? item.audioPreview.url
+            : undefined;
+        return {
+          id: `spotify-${spId}`,
+          title: item.title!.trim(),
+          artist,
+          album: kind === 'album' ? entityTitle : entityTitle || 'Spotify Chart',
+          durationSec: item.duration ? Math.round(item.duration / 1000) : 0,
+          artwork: entityArtwork,
+          region: inferRegion(artist, '', regionFallback),
+          genre: regionFallback === 'ID' ? 'Pop Indonesia' : 'Spotify Top Charts',
+          source: 'spotify',
+          previewUrl,
+          releaseYear,
+          rank: kind === 'playlist' ? idx + 1 : undefined,
+          trackNumber: kind === 'album' ? idx + 1 : undefined,
+          explicit: Boolean(item.isExplicit),
+        };
+      });
+
+    if (enrichTopArtworks && kind === 'playlist' && baseTracks.length > 0) {
+      const enrichCount = Math.min(10, baseTracks.length);
+      const artPromises = baseTracks.slice(0, enrichCount).map(async (tr) => {
+        const spTrackId = tr.id.replace(/^spotify-/, '');
+        if (!/^[A-Za-z0-9]{22}$/.test(spTrackId)) return tr.artwork;
+        const art = await fetchSpotifyOembedArtwork(`https://open.spotify.com/track/${spTrackId}`);
+        return art || tr.artwork;
+      });
+      const resolvedArts = await Promise.all(artPromises);
+      for (let i = 0; i < enrichCount; i++) {
+        if (resolvedArts[i]) {
+          baseTracks[i] = { ...baseTracks[i], artwork: resolvedArts[i] };
+        }
+      }
+    }
+
+    return {
+      entityTitle,
+      entitySubtitle,
+      artwork: entityArtwork,
+      tracks: baseTracks,
+    };
+  });
+}
+
+async function scrapeSpotifyChartPlaylist(
+  playlistId: string,
+  regionFallback: 'ID' | 'ASIA' | 'GLOBAL',
+  limit = 25,
+): Promise<Track[]> {
+  const res = await scrapeSpotifyEmbed('playlist', playlistId, regionFallback, true);
+  return res.tracks.slice(0, limit);
 }
 
 // ============================================================================
@@ -1552,7 +1867,7 @@ async function searchYouTubeMusicCandidates(
         context: {
           client: {
             clientName: 'WEB_REMIX',
-            clientVersion: '1.20241101.01.00',
+            clientVersion: '1.20250219.01.00',
             hl: 'en',
             gl: 'ID',
           },
@@ -1561,7 +1876,7 @@ async function searchYouTubeMusicCandidates(
         ...(params ? { params } : {}),
       }),
     },
-    4500,
+    5000,
   );
 
   const renderers: Record<string, unknown>[] = [];
@@ -1593,12 +1908,20 @@ async function searchYouTubeMusicCandidates(
     const metaText = extractTextRuns(flexCols[1]?.musicResponsiveListItemFlexColumnRenderer?.text);
     if (!itemTitle) continue;
 
-    const durMatch = metaText.match(/(\d{1,2}:\d{2}(?::\d{2})?)/);
-    const durationSec = durMatch ? parseDurationLabel(durMatch[1]) : 0;
-    const artistPart = metaText
-      .replace(/^(Song|Video|Single|EP)\s*•\s*/i, '')
-      .split('•')[0]
-      ?.trim() || '';
+    const parts = metaText.split('•').map((p) => p.trim()).filter(Boolean);
+    let durationSec = 0;
+    for (const p of parts) {
+      if (/^\d{1,2}:\d{2}(:\d{2})?$/.test(p)) {
+        durationSec = parseDurationLabel(p);
+      }
+    }
+    const cleanParts = parts.filter(
+      (p) =>
+        !/^\d{1,2}:\d{2}(:\d{2})?$/.test(p) &&
+        !/^(Song|Video|Lagu|Single|EP|Album|Playlist)$/i.test(p) &&
+        !/\b(plays?|views?|ditonton)\b/i.test(p),
+    );
+    const artistPart = cleanParts[0] || '';
 
     seen.add(videoId);
     out.push({ videoId, title: itemTitle, artist: artistPart, durationSec });
@@ -1606,10 +1929,118 @@ async function searchYouTubeMusicCandidates(
   return out;
 }
 
+interface InnerTubePlayerFormat {
+  itag?: number;
+  url?: string;
+  mimeType?: string;
+  bitrate?: number;
+  approxDurationMs?: string;
+}
+
+interface InnerTubePlayerResponse {
+  playabilityStatus?: { status?: string };
+  videoDetails?: { lengthSeconds?: string };
+  streamingData?: { adaptiveFormats?: InnerTubePlayerFormat[] };
+}
+
+async function extractYouTubeDirectAudio(
+  videoId: string,
+): Promise<{ url: string; durationSec: number } | null> {
+  const clients: Array<{
+    ua: string;
+    client: Record<string, string | number>;
+  }> = [
+    {
+      ua: 'com.google.android.apps.youtube.vr.oculus/1.61.48 (Linux; U; Android 12L; Quest 3 Build/SQ3A.220605.009.A1)',
+      client: {
+        clientName: 'ANDROID_VR',
+        clientVersion: '1.61.48',
+        androidSdkVersion: 32,
+        hl: 'en',
+        gl: 'US',
+      },
+    },
+    {
+      ua: 'com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_1 like Mac OS X)',
+      client: {
+        clientName: 'IOS',
+        clientVersion: '20.10.4',
+        deviceModel: 'iPhone16,2',
+        hl: 'en',
+        gl: 'US',
+      },
+    },
+  ];
+
+  for (const cfg of clients) {
+    try {
+      const data = await fetchJson<InnerTubePlayerResponse>(
+        'https://www.youtube.com/youtubei/v1/player?prettyPrint=false',
+        {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'User-Agent': cfg.ua,
+          },
+          body: JSON.stringify({
+            context: { client: cfg.client },
+            videoId,
+            contentCheckOk: true,
+            racyCheckOk: true,
+          }),
+        },
+        4500,
+      );
+
+      if (data.playabilityStatus?.status !== 'OK') continue;
+      const adaptive = data.streamingData?.adaptiveFormats ?? [];
+      const audioCandidates = adaptive
+        .filter(
+          (f): f is InnerTubePlayerFormat & { url: string; mimeType: string } =>
+            Boolean(f.url && f.mimeType?.startsWith('audio/mp4') && isValidExternalMediaUrl(f.url)),
+        )
+        .sort((a, b) => {
+          // Prefer itag 140 (~128kbps AAC) or highest bitrate mp4 audio
+          if (a.itag === 140 && b.itag !== 140) return -1;
+          if (b.itag === 140 && a.itag !== 140) return 1;
+          return (b.bitrate || 0) - (a.bitrate || 0);
+        });
+
+      const chosen = audioCandidates[0];
+      if (!chosen?.url) continue;
+
+      // Verify proxy UA can range-read this URL directly before returning it
+      const probe = await fetch(chosen.url, {
+        headers: {
+          'User-Agent': USER_AGENT,
+          Range: 'bytes=0-511',
+        },
+        signal: AbortSignal.timeout(3000),
+      });
+      void probe.body?.cancel().catch(() => {});
+      if (!probe.ok && probe.status !== 206) continue;
+
+      const durFromFormat = chosen.approxDurationMs
+        ? Math.round(Number(chosen.approxDurationMs) / 1000)
+        : 0;
+      const durFromDetails = Number(data.videoDetails?.lengthSeconds || 0) || 0;
+      return {
+        url: chosen.url,
+        durationSec: durFromDetails || durFromFormat,
+      };
+    } catch {
+      // Try next InnerTube client
+    }
+  }
+
+  return null;
+}
+
 async function resolveYouTubeMusicStream(
   title: string,
   artist: string,
   expectedDur: number,
+  forceIframe = false,
 ): Promise<StreamResolution | null> {
   try {
     const cleanArtist = artist.split(/,|&|feat\.|ft\./i)[0]?.trim() || artist;
@@ -1711,6 +2142,26 @@ async function resolveYouTubeMusicStream(
     const best = ordered[0];
     if (!best?.videoId) return null;
 
+    // Prefer native direct audio/mp4 stream so background/Chrome-exit playback runs natively via HTMLMediaElement
+    if (!forceIframe) {
+      for (const cand of ordered.slice(0, 2)) {
+        const direct = await extractYouTubeDirectAudio(cand.videoId);
+        if (direct?.url) {
+          return {
+            streamUrl: `/api/audio-proxy?url=${encodeURIComponent(direct.url)}`,
+            mode: 'audio',
+            source: 'ytmusic',
+            fullLength: true,
+            durationSec: direct.durationSec || cand.durationSec || expectedDur || 0,
+            videoId: cand.videoId,
+            fallbackVideoIds: ordered
+              .filter((c) => c.videoId !== cand.videoId)
+              .map((c) => c.videoId),
+          };
+        }
+      }
+    }
+
     return {
       streamUrl: `https://www.youtube.com/watch?v=${best.videoId}`,
       mode: 'ytmusic',
@@ -1746,7 +2197,7 @@ export async function resolveAudioStream(params: {
         .trim() || title;
 
     if (preferYtMusic) {
-      const ytmOnly = await resolveYouTubeMusicStream(cleanTitle, cleanArtist, durationSec);
+      const ytmOnly = await resolveYouTubeMusicStream(cleanTitle, cleanArtist, durationSec, true);
       if (ytmOnly) return ytmOnly;
     }
 
@@ -1918,12 +2369,15 @@ function interleaveLists(lists: Track[][]): Track[] {
 }
 
 export async function getDiscoverCatalog(scope: RegionScope = 'all'): Promise<DiscoverPayload> {
-  return withCache(`discover:${scope}`, 12 * 60 * 1000, async () => {
+  return withCache(`discover_v2:${scope}`, 12 * 60 * 1000, async () => {
     const [
       appleIdRes,
       appleJpRes,
       appleUsRes,
       deezerGlobalRes,
+      ytmChartsIdRes,
+      spotifyIdTopRes,
+      spotifyGlobalTopRes,
       ytmIdRes,
       ytmAsiaRes,
       tulusRes,
@@ -1943,6 +2397,9 @@ export async function getDiscoverCatalog(scope: RegionScope = 'all'): Promise<Di
       scrapeAppleChart('jp', 'ASIA', 20),
       scrapeAppleChart('us', 'GLOBAL', 15),
       scrapeDeezerChart(25),
+      scrapeYTMusicCharts('ID', 'ID'),
+      scrapeSpotifyChartPlaylist('37i9dQZEVXbObFQZ3JLcXt', 'ID', 20),
+      scrapeSpotifyChartPlaylist('37i9dQZEVXbMDoHDwVN2tF', 'GLOBAL', 20),
       scrapeYTMusicSearch('Lagu Hits Indonesia Terbaru', 'ID', 'ID'),
       scrapeYTMusicSearch('K-Pop J-Pop Hits', 'KR', 'ASIA'),
       scrapeItunesSearch('Tulus', 'id', 'ID', 8),
@@ -1973,10 +2430,15 @@ export async function getDiscoverCatalog(scope: RegionScope = 'all'): Promise<Di
     const newjeans = val(newjeansRes);
     const yoasobi = val(yoasobiRes);
     const jayChou = val(jayChouRes);
+    const spotifyIdTop = val(spotifyIdTopRes);
+    const spotifyGlobalTop = val(spotifyGlobalTopRes);
+    const ytmChartsId = val(ytmChartsIdRes);
 
     const indonesiaTop = deduplicateTracks([
       ...interleaveLists([tulus, dewa19, sheila, bernadya, slank]),
+      ...spotifyIdTop,
       ...val(appleIdRes),
+      ...ytmChartsId,
       ...val(ytmIdRes),
     ]).slice(0, 30);
 
@@ -1998,20 +2460,21 @@ export async function getDiscoverCatalog(scope: RegionScope = 'all'): Promise<Di
 
     const globalTop = deduplicateTracks([
       ...interleaveLists([justin, bruno]),
+      ...spotifyGlobalTop,
       ...val(deezerGlobalRes),
       ...val(appleUsRes),
     ]).slice(0, 30);
 
-    // Spotify-style Quick Mixes right at the top of Home
+    // Spotify & YT Music Quick Mixes right at the top of Home
     const quickMixCandidates: Array<{ id: string; title: string; subtitle: string; tracks: Track[] }> = [
+      { id: 'mix-spotify-id', title: 'Spotify Top 50 Indonesia', subtitle: 'Viral & Tangga Lagu ID', tracks: spotifyIdTop },
       { id: 'mix-tulus', title: 'Tulus Essentials', subtitle: 'Pop Indonesia', tracks: tulus },
       { id: 'mix-dewa19', title: 'Dewa 19 Classics', subtitle: 'Rock Legenda', tracks: dewa19 },
       { id: 'mix-sheila', title: 'Sheila On 7 Hits', subtitle: 'Nostalgia Band', tracks: sheila },
-      { id: 'mix-slank', title: 'Slank Anthology', subtitle: 'Rock Indonesia', tracks: slank },
+      { id: 'mix-spotify-global', title: 'Spotify Global Top 50', subtitle: 'Trending Dunia', tracks: spotifyGlobalTop },
       { id: 'mix-justin', title: 'Justin Bieber Radio', subtitle: 'Global Pop', tracks: justin },
       { id: 'mix-newjeans', title: 'NewJeans & K-Pop', subtitle: 'Asian Spotlight', tracks: newjeans },
       { id: 'mix-hindia', title: 'Hindia & Indo Indie', subtitle: 'Indie Pilihan', tracks: hindia },
-      { id: 'mix-yoasobi', title: 'YOASOBI & J-Pop', subtitle: 'Tokyo Charts', tracks: yoasobi },
     ];
 
     const quickMixes: QuickMix[] = quickMixCandidates
@@ -2274,7 +2737,48 @@ export async function searchCatalog(query: string): Promise<SearchPayload> {
     return { query: '', tracks: [], artists: [], albums: [] };
   }
 
-  return withCache(`search:${clean.toLowerCase()}`, 8 * 60 * 1000, async () => {
+  return withCache(`search_v2:${clean.toLowerCase()}`, 8 * 60 * 1000, async () => {
+    // Support direct Spotify Track / Album / Playlist links & URIs
+    const spTarget = parseSpotifyUrlOrUri(clean);
+    if (spTarget) {
+      try {
+        const sp = await scrapeSpotifyEmbed(spTarget.kind, spTarget.id, 'GLOBAL', true);
+        if (sp.tracks.length > 0) {
+          const artistMap = new Map<string, ArtistSummary>();
+          const albumMap = new Map<string, AlbumSummary>();
+          for (const t of sp.tracks) {
+            const artistName = t.artist.split(/,|&|feat\.|ft\./i)[0]?.trim() || t.artist;
+            const aKey = normalizeText(artistName);
+            if (aKey && !artistMap.has(aKey) && t.artwork) {
+              artistMap.set(aKey, {
+                id: `artist-${encodeURIComponent(artistName)}`,
+                name: artistName,
+                artwork: t.artwork,
+                genre: t.genre,
+                region: t.region,
+              });
+            }
+          }
+          if (spTarget.kind === 'album' && sp.artwork) {
+            albumMap.set(`sp-${spTarget.id}`, {
+              id: `album-${encodeURIComponent(sp.entityTitle)}-${encodeURIComponent(sp.entitySubtitle)}`,
+              title: sp.entityTitle,
+              artist: sp.entitySubtitle || sp.tracks[0]?.artist || 'Various Artists',
+              artwork: sp.artwork,
+            });
+          }
+          return {
+            query: clean,
+            tracks: sp.tracks,
+            artists: Array.from(artistMap.values()).slice(0, 8),
+            albums: Array.from(albumMap.values()).slice(0, 8),
+          };
+        }
+      } catch {
+        // Fall through to standard catalog search if embed fails
+      }
+    }
+
     const [ytmId, itunesId, itunesUs, deezer, sc] = await Promise.allSettled([
       scrapeYTMusicSearch(clean, 'ID', 'GLOBAL'),
       scrapeItunesSearch(clean, 'id', 'ID', 15),
@@ -2337,6 +2841,72 @@ export async function searchCatalog(query: string): Promise<SearchPayload> {
   });
 }
 
+export async function resolveBestTrackForQuery(
+  query: string,
+  expectedTitle?: string,
+  expectedArtist?: string,
+): Promise<{ best: Track | null; candidates: Track[] }> {
+  const cleanQuery = query.trim();
+  if (!cleanQuery) return { best: null, candidates: [] };
+
+  const res = await searchCatalog(cleanQuery);
+  const candidates = res.tracks ?? [];
+  if (candidates.length === 0) return { best: null, candidates: [] };
+
+  const refTitle = normalizeText(expectedTitle || cleanQuery);
+  const refArtist = normalizeText(expectedArtist || '');
+  const queryNorm = normalizeText(cleanQuery);
+  const queryTokens = queryNorm.split(' ').filter((w) => w.length >= 2);
+
+  const scored = candidates
+    .map((track, idx) => {
+      let score = Math.max(0, 30 - idx * 2);
+      const tTitle = normalizeText(track.title);
+      const tArtist = normalizeText(track.artist);
+      const combined = `${tTitle} ${tArtist}`;
+
+      if (expectedTitle && tTitle === refTitle) score += 80;
+      else if (expectedTitle && (tTitle.includes(refTitle) || refTitle.includes(tTitle))) score += 40;
+
+      if (expectedArtist && (tArtist === refArtist || tArtist.includes(refArtist) || refArtist.includes(tArtist))) {
+        score += 65;
+      }
+
+      let matchedQueryTokens = 0;
+      for (const tok of queryTokens) {
+        if (combined.includes(tok)) matchedQueryTokens += 1;
+      }
+      if (queryTokens.length > 0) {
+        score += Math.round((matchedQueryTokens / queryTokens.length) * 60);
+      }
+
+      if (track.source === 'itunes' || track.source === 'deezer' || track.source === 'ytmusic') {
+        score += 20;
+      }
+      if (track.artwork) score += 10;
+      if (track.durationSec > 45) score += 10;
+      if (
+        hasUnwantedVersionMarker(
+          track.title,
+          track.artist,
+          '',
+          expectedTitle || cleanQuery,
+          expectedArtist || cleanQuery,
+        )
+      ) {
+        score -= 90;
+      }
+
+      return { track, score };
+    })
+    .sort((a, b) => b.score - a.score);
+
+  return {
+    best: scored[0]?.track || candidates[0] || null,
+    candidates: scored.map((s) => s.track).slice(0, 6),
+  };
+}
+
 interface YtmArtistProfileData {
   name?: string;
   avatarArtwork?: string;
@@ -2378,7 +2948,7 @@ async function scrapeYTMusicArtistProfile(artistName: string): Promise<YtmArtist
           context: {
             client: {
               clientName: 'WEB_REMIX',
-              clientVersion: '1.20241101.01.00',
+              clientVersion: '1.20250219.01.00',
               hl: 'en',
               gl: 'ID',
             },
@@ -2479,7 +3049,7 @@ async function scrapeYTMusicArtistProfile(artistName: string): Promise<YtmArtist
           context: {
             client: {
               clientName: 'WEB_REMIX',
-              clientVersion: '1.20241101.01.00',
+              clientVersion: '1.20250219.01.00',
               hl: 'en',
               gl: 'ID',
             },

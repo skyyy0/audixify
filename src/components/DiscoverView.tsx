@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react';
 import {
   ArrowUpRight,
+  AudioLines,
   Disc3,
   Film,
   Layers,
@@ -58,6 +59,7 @@ interface DiscoverViewProps {
   onOpenCollageStudio?: () => void;
   onOpenListenTogether?: () => void;
   onOpenTikTokEvent?: () => void;
+  onOpenDixyWithPrompt?: (prompt?: string) => void;
 }
 
 export function DiscoverView({
@@ -73,6 +75,7 @@ export function DiscoverView({
   onOpenCollageStudio,
   onOpenListenTogether,
   onOpenTikTokEvent,
+  onOpenDixyWithPrompt,
 }: DiscoverViewProps) {
   const {
     currentTrack,
@@ -88,6 +91,7 @@ export function DiscoverView({
   const [genreTracks, setGenreTracks] = useState<Track[]>([]);
   const [genreLoading, setGenreLoading] = useState(false);
   const [genreError, setGenreError] = useState<string | null>(null);
+  const [dixyQuickPrompt, setDixyQuickPrompt] = useState('');
   const [eventBannerDismissed, setEventBannerDismissed] = useState<boolean>(() => {
     try {
       return sessionStorage.getItem('audixify_event_spotlight_dismissed') === '1';
@@ -402,6 +406,74 @@ export function DiscoverView({
                   );
                 })}
               </div>
+            </section>
+          )}
+
+          {/* Prominent Dixy AI Music Concierge Console */}
+          {onOpenDixyWithPrompt && (
+            <section
+              aria-label="Dixy AI Music Assistant"
+              className="rounded-[26px] ios-glass-surface border border-[#FF4D2E]/25 p-4 sm:p-5 lg:px-6 flex flex-col lg:flex-row lg:items-center justify-between gap-4"
+            >
+              <div className="space-y-2 min-w-0 flex-1">
+                <div className="flex items-center gap-2 flex-wrap">
+                  <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-[#FF4D2E]">
+                    <Sparkles className="w-3.5 h-3.5" />
+                    <span>Dixy AI · DJ &amp; Teman Musik Audixify</span>
+                  </span>
+                  <span className="text-[11px] font-mono text-zinc-500 dark:text-zinc-400">
+                    GLM 5.3 · DeepSeek v4.1 · GPT-6 Luna
+                  </span>
+                </div>
+                <h2 className="font-display text-lg sm:text-xl font-bold text-zinc-950 dark:text-white tracking-tight">
+                  Suruh Dixy putar lagu, cari rekomendasi, atau ngobrol santai
+                </h2>
+                <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
+                  {[
+                    'Putarkan lagu Dewa 19 Kangen',
+                    'Rekomendasi lagu Indo indie malam ini',
+                    'Setelin lagu fokus kerja',
+                  ].map((chip) => (
+                    <button
+                      key={chip}
+                      type="button"
+                      onClick={() => onOpenDixyWithPrompt(chip)}
+                      className="px-3 py-1.5 rounded-xl ios-glass-pill text-[11px] font-medium text-zinc-700 dark:text-zinc-200 hover:text-[#FF4D2E] hover:border-[#FF4D2E]/40 active:scale-95 transition-all"
+                    >
+                      {chip}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              <form
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  const clean = dixyQuickPrompt.trim();
+                  setDixyQuickPrompt('');
+                  onOpenDixyWithPrompt(clean || undefined);
+                }}
+                className="flex items-center gap-2 w-full lg:w-auto lg:min-w-[360px]"
+              >
+                <div className="relative flex-1 min-w-0">
+                  <AudioLines className="w-4 h-4 text-[#FF4D2E] absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+                  <input
+                    type="text"
+                    value={dixyQuickPrompt}
+                    onChange={(e) => setDixyQuickPrompt(e.target.value)}
+                    placeholder="Ketik: putarkan lagu..."
+                    aria-label="Perintah cepat ke Dixy AI"
+                    className="w-full h-10 pl-9 pr-3 rounded-xl text-xs sm:text-sm bg-black/[0.045] dark:bg-white/[0.07] border border-black/[0.06] dark:border-white/[0.09] focus:border-[#FF4D2E]/60 text-zinc-900 dark:text-zinc-100 placeholder:text-zinc-500 dark:placeholder:text-zinc-400 focus:outline-none"
+                  />
+                </div>
+                <button
+                  type="submit"
+                  className="h-10 px-4 rounded-xl bg-[#FF4D2E] text-white text-xs font-semibold hover:bg-[#E63E21] active:scale-95 transition-all inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 shadow-sm"
+                >
+                  <span>Buka Dixy</span>
+                  <ArrowUpRight className="w-3.5 h-3.5" />
+                </button>
+              </form>
             </section>
           )}
 
