@@ -107,7 +107,7 @@ Music discovery across Indonesia, Asia, and global charts is often fragmented ac
 
 ### 1. Clone & Install Dependencies
 ```bash
-git clone <your-repo-url>
+git clone https://github.com/skyyy0/audixify.git
 cd audixify
 npm install
 ```
